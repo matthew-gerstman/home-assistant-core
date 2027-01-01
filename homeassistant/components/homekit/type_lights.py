@@ -17,7 +17,6 @@ from pyhap.util import callback as pyhap_callback
 from homeassistant.components.light import (
     DOMAIN as LIGHT_DOMAIN,
     ColorMode,
-    LightEntity,
     LightEntityCapabilityAttribute,
     LightEntityStateAttribute,
     LightService,
@@ -34,16 +33,13 @@ from homeassistant.core import (
     State,
     callback,
 )
-from homeassistant.helpers.entity_component import DATA_INSTANCES
 from homeassistant.helpers.event import async_call_later
 from homeassistant.util import dt as dt_util
 from homeassistant.util.color import (
     color_temperature_kelvin_to_mired,
     color_temperature_mired_to_kelvin,
     color_temperature_to_hs,
-    color_temperature_to_rgb,
     color_temperature_to_rgbww,
-    match_max_scale,
 )
 
 from .accessories import TYPES, HomeAccessory
@@ -54,16 +50,11 @@ from .const import (
     CHAR_ON,
     CHAR_SATURATION,
     CONF_ADAPTIVE_LIGHTING,
-    CONF_FLOOR_RGB_COLOR,
-    CONF_MAX_COLOR_TEMP_KELVIN,
-    CONF_MIN_COLOR_TEMP_KELVIN,
-    CONF_RGB_BELOW_KELVIN,
-    CONF_WARM_RGB_COLOR,
     PROP_MAX_VALUE,
     PROP_MIN_VALUE,
     SERV_LIGHTBULB,
 )
-from .util import get_min_max, max_kelvin_to_mireds
+from .util import get_min_max
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -178,7 +169,7 @@ class Light(HomeAccessory):
         adaptive = (
             adaptive_requested
             and self.brightness_supported
-            and (self.color_temp_supported or self.rgbww_supported)
+            and self.color_temp_supported
             and not is_group
         )
         if adaptive:
@@ -195,9 +186,22 @@ class Light(HomeAccessory):
             self.char_brightness = serv_light.configure_char(CHAR_BRIGHTNESS, value=100)
 
         if CHAR_COLOR_TEMPERATURE in self.chars:
-            self.min_mireds, self.max_mireds = self._color_temperature_range(
-                attributes, adaptive=adaptive
+            min_mireds = color_temperature_kelvin_to_mired(
+                attributes.get(
+                    LightEntityCapabilityAttribute.MAX_COLOR_TEMP_KELVIN,
+                    DEFAULT_MAX_COLOR_TEMP,
+                )
             )
+            max_mireds = color_temperature_kelvin_to_mired(
+                attributes.get(
+                    LightEntityCapabilityAttribute.MIN_COLOR_TEMP_KELVIN,
+                    DEFAULT_MIN_COLOR_TEMP,
+                )
+            )
+            # Ensure min is less than max
+            self.min_mireds, self.max_mireds = get_min_max(min_mireds, max_mireds)
+            if not self.color_temp_supported and not self.rgbww_supported:
+                self.max_mireds = self.min_mireds
             self.char_color_temp = serv_light.configure_char(
                 CHAR_COLOR_TEMPERATURE,
                 value=self.min_mireds,
@@ -223,76 +227,6 @@ class Light(HomeAccessory):
             self._set_chars, serv_light.delegate
         )
 
-    def _color_temperature_range(
-        self, attributes: Mapping[str, Any], *, adaptive: bool
-    ) -> tuple[float, float]:
-        """Get the HomeKit range while retaining the bulb's white channel limits."""
-        warmest, coldest = self._entity_kelvin_range(attributes, adaptive=adaptive)
-        # In mireds, the coldest temperature is the lower bound.
-        self._entity_min_mireds, self._entity_max_mireds = get_min_max(
-            color_temperature_kelvin_to_mired(coldest),
-            color_temperature_kelvin_to_mired(warmest),
-        )
-        warm = self.config.get(CONF_MIN_COLOR_TEMP_KELVIN)
-        cold = self.config.get(CONF_MAX_COLOR_TEMP_KELVIN)
-        low = self._entity_min_mireds if cold is None else max_kelvin_to_mireds(cold)
-        high = (
-            self._entity_max_mireds
-            if warm is None
-            else color_temperature_kelvin_to_mired(warm)
-        )
-        if low > high:
-            _LOGGER.warning(
-                "%s: ignoring HomeKit overrides that invert the colour temperature range",
-                self.entity_id,
-            )
-            low, high = self._entity_min_mireds, self._entity_max_mireds
-        return low, high if self.color_temp_supported or self.rgbww_supported else low
-
-    def _entity_kelvin_range(
-        self, attributes: Mapping[str, Any], *, adaptive: bool
-    ) -> tuple[int, int]:
-        """Return the warmest and the coldest temperature of the light."""
-        if (
-            self.rgbww_supported
-            and not self.color_temp_supported
-            and (
-                adaptive
-                or CONF_MIN_COLOR_TEMP_KELVIN in self.config
-                or CONF_MAX_COLOR_TEMP_KELVIN in self.config
-                or CONF_RGB_BELOW_KELVIN in self.config
-            )
-            and (component := self.hass.data.get(DATA_INSTANCES, {}).get(LIGHT_DOMAIN))
-            and isinstance(light := component.get_entity(self.entity_id), LightEntity)
-        ):
-            # An RGBWW light without the colour temperature mode publishes no
-            # limits. These are the ones the light integration mixes with.
-            return light.min_color_temp_kelvin, light.max_color_temp_kelvin
-        return (
-            attributes.get(
-                LightEntityCapabilityAttribute.MIN_COLOR_TEMP_KELVIN,
-                DEFAULT_MIN_COLOR_TEMP,
-            ),
-            attributes.get(
-                LightEntityCapabilityAttribute.MAX_COLOR_TEMP_KELVIN,
-                DEFAULT_MAX_COLOR_TEMP,
-            ),
-        )
-
-    def _warm_rgb_color(self, mireds: int) -> tuple[int, ...] | None:
-        """Blend from the calibrated white floor toward the warm RGB colour."""
-        floor = self.config.get(CONF_RGB_BELOW_KELVIN)
-        kelvin = color_temperature_mired_to_kelvin(mireds)
-        if not floor or not self.color_supported or kelvin >= floor:
-            return None
-        warmest = color_temperature_mired_to_kelvin(self.max_mireds)
-        ratio = min(1, (floor - kelvin) / max(1, floor - warmest))
-        white = self.config.get(CONF_FLOOR_RGB_COLOR) or color_temperature_to_rgb(floor)
-        return tuple(
-            round(start + (end - start) * ratio)
-            for start, end in zip(white, self.config[CONF_WARM_RGB_COLOR], strict=True)
-        )
-
     @override
     @callback
     @pyhap_callback  # type: ignore[untyped-decorator]
@@ -315,7 +249,7 @@ class Light(HomeAccessory):
         if self._event_timer is not None:
             self._event_timer()
             self._event_timer = None
-        if not keep_pending_writes or not (self.adaptive_lighting or self._write_task):
+        if not keep_pending_writes:
             self._pending_events.clear()
 
     @callback
@@ -435,7 +369,7 @@ class Light(HomeAccessory):
             return
         if self.adaptive_lighting and char_values.keys() & {CHAR_HUE, CHAR_SATURATION}:
             self.adaptive_lighting.disable("manual colour change")
-        if self.adaptive_lighting or self._write_task is not None:
+        if self.config.get(CONF_ADAPTIVE_LIGHTING):
             # Clear an Off from an earlier write while retaining same-write precedence.
             if (
                 char_values.get(CHAR_ON)
@@ -502,10 +436,30 @@ class Light(HomeAccessory):
             self._send_write(service, params, ", ".join(events))
             return
 
+        # Handle white channels
         if CHAR_COLOR_TEMPERATURE in char_values:
             temp = char_values[CHAR_COLOR_TEMPERATURE]
             events.append(f"color temperature at {temp}")
-            params.update(self._temperature_params(temp, brightness_pct))
+            bright_val = round(
+                ((brightness_pct or self.char_brightness.value) * 255) / 100
+            )
+            if self.color_temp_supported:
+                params[LightServiceArgument.COLOR_TEMP_KELVIN] = (
+                    color_temperature_mired_to_kelvin(temp)
+                )
+            elif self.rgbww_supported:
+                params[LightServiceArgument.RGBWW_COLOR] = color_temperature_to_rgbww(
+                    color_temperature_mired_to_kelvin(temp),
+                    bright_val,
+                    color_temperature_mired_to_kelvin(self.max_mireds),
+                    color_temperature_mired_to_kelvin(self.min_mireds),
+                )
+            elif self.rgbw_supported:
+                params[LightServiceArgument.RGBW_COLOR] = (*(0,) * 3, bright_val)
+            elif self.white_supported:
+                params[LightServiceArgument.WHITE] = True
+                if not brightness_pct:
+                    params[LightServiceArgument.BRIGHTNESS] = bright_val
 
         elif CHAR_HUE in char_values or CHAR_SATURATION in char_values:
             hue_sat = (
@@ -516,59 +470,14 @@ class Light(HomeAccessory):
             events.append(f"set color at {hue_sat}")
             params[LightServiceArgument.HS_COLOR] = hue_sat
 
-        if brightness_pct and CHAR_COLOR_TEMPERATURE not in char_values:
+        if (
+            brightness_pct
+            and LightServiceArgument.RGBWW_COLOR not in params
+            and LightServiceArgument.RGBW_COLOR not in params
+        ):
             params[LightServiceArgument.BRIGHTNESS_PCT] = brightness_pct
 
         self._send_write(service, params, ", ".join(events))
-
-    def _temperature_params(
-        self, mireds: int, brightness_pct: int | None
-    ) -> dict[str, Any]:
-        """Translate both scheduled and manual temperatures into a light action."""
-        kelvin = color_temperature_mired_to_kelvin(mireds)
-        level = brightness_pct or self.char_brightness.value
-        brightness = round(level * 255 / 100)
-
-        params: dict[str, Any]
-        if (rgb := self._warm_rgb_color(mireds)) is not None:
-            params = {LightServiceArgument.RGB_COLOR: rgb}
-            if ColorMode.RGB not in self.color_modes:
-                if self.rgbww_supported:
-                    params = {LightServiceArgument.RGBWW_COLOR: (*rgb, 0, 0)}
-                elif self.rgbw_supported:
-                    params = {LightServiceArgument.RGBW_COLOR: (*rgb, 0)}
-            brightness_pct = level
-        elif self.color_temp_supported:
-            params = {LightServiceArgument.COLOR_TEMP_KELVIN: kelvin}
-        elif self.rgbww_supported:
-            if self.adaptive_lighting:
-                brightness_pct, brightness = level, 255
-            else:
-                brightness_pct = None
-            params = {
-                LightServiceArgument.RGBWW_COLOR: color_temperature_to_rgbww(
-                    kelvin,
-                    brightness,
-                    color_temperature_mired_to_kelvin(self._entity_max_mireds),
-                    color_temperature_mired_to_kelvin(self._entity_min_mireds),
-                )
-            }
-        elif self.rgbw_supported:
-            return {LightServiceArgument.RGBW_COLOR: (0, 0, 0, brightness)}
-        else:
-            params = {LightServiceArgument.WHITE: True}
-            if not brightness_pct:
-                params[LightServiceArgument.BRIGHTNESS] = brightness
-
-        if self.adaptive_lighting and (
-            rgbww := params.get(LightServiceArgument.RGBWW_COLOR)
-        ):
-            # RGBWW integrations that derive brightness from the highest channel
-            # apply brightness separately from the ratio of the white channels.
-            params[LightServiceArgument.RGBWW_COLOR] = match_max_scale((255,), rgbww)
-        if brightness_pct:
-            params[LightServiceArgument.BRIGHTNESS_PCT] = brightness_pct
-        return params
 
     def _send_write(
         self,
@@ -578,24 +487,13 @@ class Light(HomeAccessory):
         *,
         temperature: int | None = None,
     ) -> None:
-        if self.adaptive_lighting is None:
+        if not self.config.get(CONF_ADAPTIVE_LIGHTING):
             self.async_call_service(LIGHT_DOMAIN, service, params, description)
             return
         self.hass.async_create_task(
             self._async_write(service, params, description, temperature),
             eager_start=True,
         )
-
-    def _adaptive_temperature_params(
-        self, temperature: int, state: State
-    ) -> dict[str, Any]:
-        params = self._temperature_params(temperature, None)
-        if LightServiceArgument.BRIGHTNESS_PCT in params and (
-            brightness := state.attributes.get(LightEntityStateAttribute.BRIGHTNESS)
-        ):
-            params.pop(LightServiceArgument.BRIGHTNESS_PCT)
-            params[LightServiceArgument.BRIGHTNESS] = brightness
-        return params
 
     async def _async_write(
         self,
@@ -605,12 +503,12 @@ class Light(HomeAccessory):
         temperature: int | None,
     ) -> None:
         """Serialize writes for an adaptive accessory and drain its manual batch."""
-        if TYPE_CHECKING:
-            assert self.adaptive_lighting is not None
         if not self._subscriptions:
             return
         old_state = self.hass.states.get(self.entity_id)
         if temperature is not None:
+            if TYPE_CHECKING:
+                assert self.adaptive_lighting is not None
             if (
                 old_state is None
                 or old_state.state != STATE_ON
@@ -618,7 +516,9 @@ class Light(HomeAccessory):
             ):
                 self.adaptive_lighting.discard_applied()
                 return
-            params.update(self._adaptive_temperature_params(temperature, old_state))
+            params[LightServiceArgument.COLOR_TEMP_KELVIN] = (
+                color_temperature_mired_to_kelvin(temperature)
+            )
 
         self._write_task = current_task()
         try:
@@ -633,7 +533,7 @@ class Light(HomeAccessory):
             self._write_task = None
         if not self._subscriptions:
             return
-        if temperature is not None and not succeeded:
+        if self.adaptive_lighting and temperature is not None and not succeeded:
             self.adaptive_lighting.discard_applied()
         if self._pending_events:
             self._async_drain_writes()
@@ -643,6 +543,7 @@ class Light(HomeAccessory):
         if temperature is not None:
             if (
                 succeeded
+                and self.adaptive_lighting
                 and self.adaptive_lighting.transition
                 and new_state
                 and new_state.state == STATE_ON
