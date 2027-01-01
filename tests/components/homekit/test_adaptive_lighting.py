@@ -5165,6 +5165,19 @@ async def test_a_light_that_lost_power_follows_the_curve_again(
     assert len(calls) == 1
 
 
+async def test_a_light_that_did_not_come_on_is_not_taken_over_later(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Switching on from HomeKit claims the light for a short while only."""
+    record = CurveRecord()
+    coloured = State(DEMO_LIGHT, STATE_ON, COLOURED)
+
+    record.reset(take_over=True)
+    assert record.may_write(coloured)
+    freezer.tick(61)
+    assert not record.may_write(coloured)
+
+
 async def test_a_point_outside_the_range_of_the_light_is_recognised(
     hass: HomeAssistant, hk_driver: HomeDriver
 ) -> None:

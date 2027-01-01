@@ -32,6 +32,9 @@ REMEMBERED_POINTS = 6
 # A light may report a value on its way to the one it was just sent.
 SETTLE_TIME = timedelta(seconds=5)
 
+# A light HomeKit switched on may never come on.
+TAKE_OVER_TIME = timedelta(seconds=60)
+
 COLOUR_MODES = {
     ColorMode.HS,
     ColorMode.XY,
@@ -48,20 +51,23 @@ class CurveRecord:
         """Create the record of a light no schedule has written to."""
         self._points: deque[float] = deque(maxlen=REMEMBERED_POINTS)
         self._sent_at: datetime | None = None
-        self._take_over = False
+        self._take_over_until: datetime | None = None
         self._released = False
 
     @property
     def taking_over(self) -> bool:
         """Whether the next point replaces whatever the light shows."""
-        return self._take_over
+        return (
+            self._take_over_until is not None
+            and dt_util.utcnow() < self._take_over_until
+        )
 
     @callback
     def reset(self, *, take_over: bool) -> None:
         """Follow the schedule again, whatever the light shows if taking over."""
         self._points.clear()
         self._sent_at = None
-        self._take_over = take_over
+        self._take_over_until = dt_util.utcnow() + TAKE_OVER_TIME if take_over else None
         self._released = False
 
     @callback
@@ -73,7 +79,7 @@ class CurveRecord:
             return False
         if self._released:
             return False
-        if state.state != STATE_ON or self._take_over or not self._changed(state):
+        if state.state != STATE_ON or self.taking_over or not self._changed(state):
             return True
         if not self._sent_at or dt_util.utcnow() - self._sent_at >= SETTLE_TIME:
             self._released = True
@@ -98,7 +104,7 @@ class CurveRecord:
             kelvin = min(kelvin, coldest)
         self._points.append(color_temperature_kelvin_to_mired(kelvin))
         self._sent_at = dt_util.utcnow()
-        self._take_over = False
+        self._take_over_until = None
 
     def _changed(self, state: State) -> bool:
         """Return whether the light shows something no schedule sent."""
