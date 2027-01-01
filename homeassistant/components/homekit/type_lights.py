@@ -1,5 +1,6 @@
 """Class to hold all light accessories."""
 
+from asyncio import current_task
 from datetime import datetime
 import logging
 from typing import TYPE_CHECKING, Any, override
@@ -31,13 +32,15 @@ from homeassistant.const import (
 )
 from homeassistant.core import (
     CALLBACK_TYPE,
+    Context,
     Event,
     EventStateChangedData,
+    HomeAssistant,
     State,
     callback,
 )
 from homeassistant.helpers.entity_component import DATA_INSTANCES
-from homeassistant.helpers.event import async_call_later
+from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 from homeassistant.util import dt as dt_util
 from homeassistant.util.color import (
     color_temperature_kelvin_to_mired,
@@ -70,7 +73,12 @@ from .const import (
     PROP_MIN_VALUE,
     SERV_LIGHTBULB,
 )
-from .light_commands import LightCommand, async_get_light_command_slot
+from .curve_record import async_get_curve_record
+from .light_commands import (
+    DATA_LIGHT_COMMANDS,
+    LightCommand,
+    async_get_light_command_slot,
+)
 from .util import get_min_max, max_kelvin_to_mireds
 
 if TYPE_CHECKING:
@@ -90,17 +98,35 @@ DEFAULT_MAX_COLOR_TEMP = 6500  # 153 mireds
 COLOR_MODES_WITH_WHITES = {ColorMode.RGBW, ColorMode.RGBWW, ColorMode.WHITE}
 
 
-def _is_group(attributes: Mapping[str, Any]) -> bool:
-    """Return whether a light is made of others.
+def _light_members(hass: HomeAssistant, entity_id: str) -> set[str]:
+    """Expand nested light groups and Hue rooms, ignoring cycles."""
+    pending = [entity_id]
+    seen: set[str] = set()
+    members: set[str] = set()
+    while pending:
+        target = pending.pop()
+        if target in seen or not target.startswith("light."):
+            continue
+        seen.add(target)
+        if (state := hass.states.get(target)) is None:
+            continue
+        if ATTR_ENTITY_ID in state.attributes:
+            pending.extend(state.attributes[ATTR_ENTITY_ID] or ())
+        else:
+            members.add(target)
+    return members
 
-    Its curve would switch on a member that is off, and be undone, or undo,
-    what is sent to a member. Light groups list their members in one attribute,
-    the groups of an integration, such as ZHA or MQTT, in another.
-    """
-    return any(
-        attributes.get(name) is not None
-        for name in (ATTR_ENTITY_ID, ATTR_GROUP_ENTITIES)
-    )
+
+def _curve_members(hass: HomeAssistant, entity_id: str) -> set[str]:
+    """Return the members a schedule can write a temperature to."""
+    return {
+        member
+        for member in _light_members(hass, entity_id)
+        if (state := hass.states.get(member))
+        and color_temp_supported(
+            state.attributes.get(LightEntityCapabilityAttribute.SUPPORTED_COLOR_MODES)
+        )
+    }
 
 
 class _LightServiceDelegate(ServiceDelegate):  # type: ignore[misc]
@@ -179,10 +205,13 @@ class Light(HomeAccessory):
 
         # WHITE and RGBW lights get a single temperature, with no curve to follow.
         self._adaptive_lighting_enabled = self._supports_adaptive_lighting(attributes)
-        if self.config.get(CONF_ADAPTIVE_LIGHTING) and _is_group(attributes):
+        if (
+            self.config.get(CONF_ADAPTIVE_LIGHTING)
+            and ATTR_GROUP_ENTITIES in attributes
+            and ATTR_ENTITY_ID not in attributes
+        ):
             _LOGGER.warning(
-                "%s: ignoring adaptive_lighting, it is not supported on groups; "
-                "set it on each of the lights instead",
+                "%s: ignoring adaptive_lighting, no light members listed in entity_id",
                 self.entity_id,
             )
         self._light_commands = async_get_light_command_slot(
@@ -218,15 +247,6 @@ class Light(HomeAccessory):
             entity_max_mireds: float = color_temperature_kelvin_to_mired(warmest_kelvin)
             entity_min_mireds, entity_max_mireds = get_min_max(
                 entity_min_mireds, entity_max_mireds
-            )
-            # Mixing the white channels uses the range of the light, whatever
-            # HomeKit is offered. The warm colour needs it, but keeps the slider.
-            mix_warmest, mix_coldest = self._entity_kelvin_range(
-                attributes, (*limit_options, CONF_RGB_BELOW_KELVIN)
-            )
-            self._entity_min_mireds, self._entity_max_mireds = get_min_max(
-                color_temperature_kelvin_to_mired(mix_coldest),
-                color_temperature_kelvin_to_mired(mix_warmest),
             )
 
             # Mireds run opposite to kelvin; an override that inverts them is ignored.
@@ -298,9 +318,15 @@ class Light(HomeAccessory):
         color_modes = (
             attributes.get(LightEntityCapabilityAttribute.SUPPORTED_COLOR_MODES) or []
         )
+        if not self.config.get(CONF_ADAPTIVE_LIGHTING):
+            return False
+        if ATTR_ENTITY_ID in attributes:
+            return (
+                color_temp_supported(color_modes)
+                and CONF_RGB_BELOW_KELVIN not in self.config
+            )
         return bool(
-            self.config.get(CONF_ADAPTIVE_LIGHTING)
-            and not _is_group(attributes)
+            ATTR_GROUP_ENTITIES not in attributes
             and brightness_supported(color_modes)
             and (color_temp_supported(color_modes) or ColorMode.RGBWW in color_modes)
         )
@@ -333,9 +359,36 @@ class Light(HomeAccessory):
             ),
         )
 
+    def _mixing_kelvin_range(self) -> tuple[int, int]:
+        """Return the range the white channels are mixed with.
+
+        It is the range of the light, whatever HomeKit is offered: the warm
+        colour needs it but keeps the slider. Read at each write, as a light may
+        change limits it does not publish without reporting a new state.
+        """
+        state = self.hass.states.get(self.entity_id)
+        warmest_kelvin, coldest_kelvin = self._entity_kelvin_range(
+            state.attributes if state else {},
+            (
+                CONF_MIN_COLOR_TEMP_KELVIN,
+                CONF_MAX_COLOR_TEMP_KELVIN,
+                CONF_RGB_BELOW_KELVIN,
+            ),
+        )
+        min_mireds, max_mireds = get_min_max(
+            color_temperature_kelvin_to_mired(coldest_kelvin),
+            color_temperature_kelvin_to_mired(warmest_kelvin),
+        )
+        return (
+            color_temperature_mired_to_kelvin(max_mireds),
+            color_temperature_mired_to_kelvin(min_mireds),
+        )
+
     def _reload_values(self, attributes: Mapping[str, Any]) -> list[Any]:
         """Return the values whose change calls for a new accessory."""
-        return [attributes.get(name) for name in self._reload_on_change_attrs]
+        return [ATTR_ENTITY_ID in attributes] + [
+            attributes.get(name) for name in self._reload_on_change_attrs
+        ]
 
     @override
     @callback
@@ -356,7 +409,7 @@ class Light(HomeAccessory):
             if new_state.state == STATE_ON:
                 if not self._light_commands.holds_unsent_turn_on_only:
                     self._light_commands.forget_turn_on()
-            elif not self._light_commands.holds_unsent_turn_off_only:
+            elif not self._light_commands.turn_off_waits:
                 self._light_commands.pending_turn_off.clear()
                 self._light_commands.curve_hold.clear()
         if new_state and new_state.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN):
@@ -387,6 +440,8 @@ class Light(HomeAccessory):
         if self.adaptive_lighting:
             self.adaptive_lighting.start()
             self.adaptive_lighting.schedule_restore()
+            if self._light_commands.take_missed_colour(self.driver.entry_id):
+                self._async_stop_curve()
         elif self.aid is not None and not self.config.get(CONF_ADAPTIVE_LIGHTING):
             # Only turning the option off drops the schedule, missing modes do not.
             accessory_state = self.driver.accessory_state(self.aid)
@@ -455,14 +510,41 @@ class Light(HomeAccessory):
             self.adaptive_lighting.notify_manual_change()
 
     @property
+    def _reports_curve(self) -> bool:
+        """Whether the light reports the curve's temperature as it was sent."""
+        return self.color_temp_supported and CONF_RGB_BELOW_KELVIN not in self.config
+
+    @property
+    def curve_taking_over(self) -> bool:
+        """Whether HomeKit asked for the next point, so no report is awaited."""
+        return any(
+            async_get_curve_record(self.hass, member).taking_over
+            for member in _curve_members(self.hass, self.entity_id)
+        )
+
+    @callback
+    def async_take_over_curve(self) -> None:
+        """Let a schedule a person switched on replace what the light shows."""
+        for member in _curve_members(self.hass, self.entity_id):
+            async_get_curve_record(self.hass, member).reset(
+                take_over=self.hass.states.is_state(member, STATE_ON)
+            )
+
+    def _changed_members(self) -> set[str]:
+        """Return the lit lights that no longer show what a schedule sent."""
+        return {
+            member
+            for member in _curve_members(self.hass, self.entity_id)
+            if (state := self.hass.states.get(member))
+            # Asked first, as it also notes a light that lost power.
+            and not async_get_curve_record(self.hass, member).may_write(state)
+            and state.state == STATE_ON
+        }
+
+    @property
     def turn_off_pending(self) -> bool:
         """Whether the curve still has to wait after a requested turn-off."""
         return self._light_commands.turn_off_blocks_curve
-
-    @property
-    def turn_on_pending(self) -> bool:
-        """Whether a requested turn-on still waits for the entity to confirm."""
-        return self._light_commands.turn_on_unconfirmed
 
     @callback
     def async_set_adaptive_color_temperature(self, mireds: int) -> None:
@@ -547,6 +629,9 @@ class Light(HomeAccessory):
         turn_on_was_pending = self._light_commands.turn_on_unconfirmed
         if wants_turn_on:
             turn_on_token = self._light_commands.request_turn_on(entity_on=entity_on)
+            for member in _curve_members(self.hass, self.entity_id):
+                if not self.hass.states.is_state(member, STATE_ON):
+                    async_get_curve_record(self.hass, member).reset(take_over=True)
 
         if CHAR_BRIGHTNESS in char_values:
             if char_values[CHAR_BRIGHTNESS] == 0:
@@ -639,9 +724,120 @@ class Light(HomeAccessory):
         )
         return succeeded
 
+    def _curve_targets(self) -> list[str]:
+        """Select lit members at dispatch and order overlapping accessory writes."""
+        targets = {self.entity_id}
+        state = self.hass.states.get(self.entity_id)
+        if state is None or self.outdated:
+            return []
+        if ATTR_ENTITY_ID in state.attributes:
+            targets = {
+                member
+                for member in _curve_members(self.hass, self.entity_id)
+                if self.hass.states.is_state(member, STATE_ON)
+            }
+        if self._reports_curve and (changed := targets & self._changed_members()):
+            # One that is still settling is tried again at the next update.
+            self._async_discard_curve()
+            targets -= changed
+        if not targets:
+            return []
+        shared = {}
+        skipped = False
+        for entity_id, slot in self.hass.data[DATA_LIGHT_COMMANDS].items():
+            if slot is self._light_commands:
+                continue
+            if entity_id not in targets and (
+                (other := self.hass.states.get(entity_id)) is None
+                or ATTR_ENTITY_ID not in other.attributes
+            ):
+                continue
+            if overlap := targets & _light_members(self.hass, entity_id):
+                if slot.blocks_group_update:
+                    targets -= overlap
+                    skipped = True
+                else:
+                    shared[slot] = overlap
+        if skipped and targets:
+            self._async_discard_curve()
+        task = current_task()
+        if TYPE_CHECKING:
+            assert task is not None
+        for slot, overlap in shared.items():
+            if targets & overlap:
+                slot.track_shared_curve(task)
+        return sorted(targets)
+
+    async def _async_send_curve(
+        self, params: dict[str, Any], targets: list[str]
+    ) -> bool:
+        """Undo a late scheduled On only when its own state report reversed Off."""
+        context = Context()
+        switched_off: set[str] = set()
+        queues = self.hass.data[DATA_LIGHT_COMMANDS]
+        tokens = {
+            target: slot.turn_on_token
+            for target in targets
+            if (slot := queues.get(target)) is not None
+        }
+        token = self._light_commands.turn_on_token
+
+        @callback
+        def record_power(event: Event[EventStateChangedData]) -> None:
+            state = event.data["new_state"]
+            if state and state.context.id == context.id:
+                return
+            if state and state.state == STATE_OFF:
+                switched_off.add(state.entity_id)
+            else:
+                switched_off.discard(event.data["entity_id"])
+
+        cancel = async_track_state_change_event(self.hass, targets, record_power)
+        try:
+            succeeded = await self.async_call_service_and_wait(
+                LIGHT_DOMAIN,
+                LightService.TURN_ON,
+                params,
+                fire_event=False,
+                context=context,
+            )
+        finally:
+            cancel()
+        if not succeeded:
+            self._async_discard_curve()
+        if (
+            not switched_off
+            or token != self._light_commands.turn_on_token
+            or not self._subscriptions
+        ):
+            return succeeded
+        reversed_off = [
+            target
+            for target in switched_off
+            if (state := self.hass.states.get(target))
+            and state.state == STATE_ON
+            and state.context.id == context.id
+            and (
+                target not in tokens
+                or (
+                    (slot := queues.get(target))
+                    and slot.turn_on_token == tokens[target]
+                )
+            )
+        ]
+        if reversed_off:
+            await self.async_call_service_and_wait(
+                LIGHT_DOMAIN,
+                LightService.TURN_OFF,
+                {TargetKey.ENTITY_ID: reversed_off},
+                fire_event=False,
+            )
+        return succeeded
+
     async def _async_send_light_command(self, command: LightCommand) -> bool:
         """Send a command to the light, built from the newest state."""
         previous_temperature = curve_temperature = None
+        targets: list[str] = []
         if command.service == LightService.TURN_OFF:
             params: dict[str, Any] = {TargetKey.ENTITY_ID: self.entity_id}
             description = command.description
@@ -666,28 +862,49 @@ class Light(HomeAccessory):
                 if self.adaptive_lighting:
                     self.adaptive_lighting.discard_applied()
                 return True
-            if command.curve:
+            curve = command.curve
+            if command.curve_only:
+                targets = self._curve_targets()
+                if not targets:
+                    self._async_discard_curve()
+                    return True
+            elif curve and self._reports_curve and self._changed_members():
+                # The rest of the batch goes to the whole room.
+                _LOGGER.debug(
+                    "%s: changed outside HomeKit, not adapting", self.entity_id
+                )
+                self._async_discard_curve()
+                curve = False
+                del char_values[CHAR_COLOR_TEMPERATURE]
+            if curve:
                 # Bulbs on the RGBWW/RGB paths do not report color_temp_kelvin,
                 # so the state update would leave the characteristic stale.
                 previous_temperature = self.char_color_temp.value
                 self.char_color_temp.set_value(char_values[CHAR_COLOR_TEMPERATURE])
                 curve_temperature = self.char_color_temp.value
             params, events = self._async_light_params(char_values)
+            if curve and self._reports_curve:
+                for target in targets or _curve_members(self.hass, self.entity_id):
+                    if member := self.hass.states.get(target):
+                        async_get_curve_record(self.hass, target).note_sent(
+                            member, params[LightServiceArgument.COLOR_TEMP_KELVIN]
+                        )
             description = ", ".join(events)
             _LOGGER.debug(
                 "Calling light service with params: %s -> %s",
                 char_values,
                 params,
             )
-        succeeded = await self.async_call_service_and_wait(
-            LIGHT_DOMAIN,
-            command.service,
-            params,
-            description,
-            fire_event=not command.curve_only,
-        )
-        if not succeeded and command.sets_colour:
-            self._async_discard_curve()
+        if command.curve_only:
+            if targets != [self.entity_id]:
+                params[TargetKey.ENTITY_ID] = targets
+            succeeded = await self._async_send_curve(params, targets)
+        else:
+            succeeded = await self.async_call_service_and_wait(
+                LIGHT_DOMAIN, command.service, params, description
+            )
+            if not succeeded and command.sets_colour:
+                self._async_discard_curve()
         if (
             not succeeded
             and curve_temperature is not None
@@ -760,8 +977,7 @@ class Light(HomeAccessory):
                 params[LightServiceArgument.RGBWW_COLOR] = color_temperature_to_rgbww(
                     color_temperature_mired_to_kelvin(temp),
                     255 if full_scale_colour else bright_val,
-                    color_temperature_mired_to_kelvin(self._entity_max_mireds),
-                    color_temperature_mired_to_kelvin(self._entity_min_mireds),
+                    *self._mixing_kelvin_range(),
                 )
             elif self.rgbw_supported:
                 params[LightServiceArgument.RGBW_COLOR] = (*(0,) * 3, bright_val)
@@ -783,11 +999,29 @@ class Light(HomeAccessory):
         if full_scale_colour and not brightness_pct:
             # The colour is full scale. Without a brightness some integrations
             # apply it as is and raise a dimmed bulb to full output.
-            brightness_pct = self.char_brightness.value
+            brightness_pct = self._brightness_pct_to_keep()
         if brightness_pct and not brightness_in_colour:
             params[LightServiceArgument.BRIGHTNESS_PCT] = brightness_pct
 
         return params, events
+
+    def _brightness_pct_to_keep(self) -> float:
+        """Return the brightness to send when no new one is asked for.
+
+        The percentage HomeKit keeps is too coarse for a dim light, so the level
+        of the light is used while it is the one HomeKit shows. One that does
+        not match is older than what was last written.
+        """
+        state = self.hass.states.get(self.entity_id)
+        level = state and state.attributes.get(LightEntityStateAttribute.BRIGHTNESS)
+        shown: float = self.char_brightness.value
+        if (
+            level
+            and max(1, round(level / 255 * 100)) == shown
+            and round(shown * 255 / 100) != level
+        ):
+            return float(level) * 100 / 255
+        return shown
 
     @callback
     def _async_settle_power_request(
