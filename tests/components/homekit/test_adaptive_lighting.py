@@ -882,30 +882,23 @@ async def test_a_light_without_capabilities_at_boot_is_rebuilt_when_they_appear(
     assert reloads == [("light.demo",)]
 
 
-@pytest.mark.parametrize("members_attribute", [ATTR_ENTITY_ID, ATTR_GROUP_ENTITIES])
-async def test_adaptive_lighting_is_not_offered_on_a_group(
-    hass: HomeAssistant,
-    hk_driver: HomeDriver,
-    caplog: pytest.LogCaptureFixture,
-    members_attribute: str,
+async def test_adaptive_lighting_skips_segment_groups(
+    hass: HomeAssistant, hk_driver: HomeDriver, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """The group stays an ordinary light, and the log says what to do instead."""
-    await _setup_light(hass, hk_driver)
-    assert "not supported on groups" not in caplog.text
+    """Segment IDs alone do not identify individually tunable light members."""
     hass.states.async_set(
         "light.demo",
         STATE_ON,
         {
-            **hass.states.get("light.demo").attributes,
-            members_attribute: ["light.kitchen"],
+            LightEntityCapabilityAttribute.SUPPORTED_COLOR_MODES: [
+                ColorMode.COLOR_TEMP
+            ],
+            ATTR_GROUP_ENTITIES: ["light.segment"],
         },
     )
-
     group = Light(
         hass, hk_driver, "Light", "light.demo", 2, {CONF_ADAPTIVE_LIGHTING: True}
     )
-
-    assert group.adaptive_lighting is None
     assert not set(ADAPTIVE_LIGHTING_CHARS) & set(group.chars)
     assert "light.demo: ignoring adaptive_lighting" in caplog.text
 
@@ -4763,3 +4756,195 @@ async def test_the_tile_keeps_its_temperature_when_a_waiting_point_is_dropped(
     await hass.async_block_till_done()
 
     assert acc.char_color_temp.value == shown
+
+
+def _setup_room(hass: HomeAssistant, hk_driver: HomeDriver) -> Light:
+    """Bridge a room with a nested group and a bulb in both."""
+    attrs = {
+        LightEntityCapabilityAttribute.SUPPORTED_COLOR_MODES: [ColorMode.COLOR_TEMP],
+        LightEntityStateAttribute.BRIGHTNESS: 180,
+    }
+    hass.states.async_set("light.a", STATE_ON, attrs)
+    hass.states.async_set("light.b", STATE_OFF, attrs)
+    hass.states.async_set(
+        "light.dim",
+        STATE_ON,
+        {LightEntityCapabilityAttribute.SUPPORTED_COLOR_MODES: [ColorMode.BRIGHTNESS]},
+    )
+    hass.states.async_set(
+        "light.sub",
+        STATE_ON,
+        {**attrs, ATTR_ENTITY_ID: ["light.a", "light.b", "light.dim", "light.room"]},
+    )
+    hass.states.async_set(
+        "light.room",
+        STATE_ON,
+        {**attrs, ATTR_ENTITY_ID: {"light.sub", "light.a", "light.missing"}},
+    )
+    room = Light(
+        hass, hk_driver, "Room", "light.room", 1, {CONF_ADAPTIVE_LIGHTING: True}
+    )
+    hk_driver.add_accessory(room)
+    room.run()
+    return room
+
+
+async def test_room_schedule(hass: HomeAssistant, hk_driver: HomeDriver) -> None:
+    """Only lit temperature-capable members receive the schedule, once each."""
+    room = _setup_room(hass, hk_driver)
+    calls = async_mock_service(hass, LIGHT_DOMAIN, "turn_on")
+    await _write_control(hass, room, TRANSITION_CONTROL_WRITE)
+    await _wait_for_light_coalesce(hass)
+    (call,) = calls
+    assert call.data[ATTR_ENTITY_ID] == ["light.a"]
+    assert LightServiceArgument.COLOR_TEMP_KELVIN in call.data
+    assert LightServiceArgument.BRIGHTNESS_PCT not in call.data
+    off = async_mock_service(hass, LIGHT_DOMAIN, "turn_off")
+    await _write_chars(hass, hk_driver, room, {"on": 0})
+    assert off[0].data[ATTR_ENTITY_ID] == "light.room"
+
+
+async def test_room_checks_members_at_dispatch(
+    hass: HomeAssistant, hk_driver: HomeDriver
+) -> None:
+    """A member switched off during coalescing must not be woken."""
+    room = _setup_room(hass, hk_driver)
+    calls = async_mock_service(hass, LIGHT_DOMAIN, "turn_on")
+    await _write_control(hass, room, TRANSITION_CONTROL_WRITE)
+    hass.states.async_set("light.a", STATE_OFF)
+    await _wait_for_light_coalesce(hass)
+    assert not calls
+
+
+async def test_room_curve_waits_for_member_off(
+    hass: HomeAssistant, hk_driver: HomeDriver, run_driver: HomeDriver
+) -> None:
+    """A polled member still reporting on must respect a HomeKit Off."""
+    room = _setup_room(hass, hk_driver)
+    bulb = Light(hass, run_driver, "Bulb", "light.a", 1, {CONF_ADAPTIVE_LIGHTING: True})
+    run_driver.add_accessory(bulb)
+    bulb.run()
+    async_mock_service(hass, LIGHT_DOMAIN, "turn_off")
+    calls = async_mock_service(hass, LIGHT_DOMAIN, "turn_on")
+    await _write_chars(hass, run_driver, bulb, {"on": 0})
+    await _write_control(hass, room, TRANSITION_CONTROL_WRITE)
+    await _wait_for_light_coalesce(hass)
+    assert not calls
+
+
+async def test_member_off_waits_for_room_update(
+    hass: HomeAssistant, hk_driver: HomeDriver, run_driver: HomeDriver
+) -> None:
+    """An individually exposed bulb shares the room's in-flight call."""
+    room = _setup_room(hass, hk_driver)
+    bulb = Light(hass, run_driver, "Bulb", "light.a", 1, {})
+    run_driver.add_accessory(bulb)
+    bulb.run()
+    gate = asyncio.Event()
+    landed = await _start_a_slow_curve_write(hass, room, [gate])
+    off = async_mock_service(hass, LIGHT_DOMAIN, "turn_off")
+    try:
+        await _send_chars(run_driver, bulb, {"on": 0})
+        _fire_light_coalesce(hass)
+        await asyncio.sleep(0)
+        assert not off
+    finally:
+        gate.set()
+    await hass.async_block_till_done()
+    assert landed[0].data[ATTR_ENTITY_ID] == ["light.a"]
+    assert off[0].data[ATTR_ENTITY_ID] == "light.a"
+
+
+async def _external_off(hass: HomeAssistant, driver: HomeDriver, acc: Light) -> None:
+    state = hass.states.get(acc.entity_id)
+    assert state
+    hass.states.async_set(acc.entity_id, STATE_OFF, state.attributes)
+
+
+async def _timed_out_off(hass: HomeAssistant, driver: HomeDriver, acc: Light) -> None:
+    await _write_after_the_queue_gave_up(hass, driver, acc, {"on": 0})
+
+
+async def _newer_on(hass: HomeAssistant, driver: HomeDriver, acc: Light) -> None:
+    await _external_off(hass, driver, acc)
+    state = hass.states.get(acc.entity_id)
+    assert state
+    hass.states.async_set(
+        acc.entity_id,
+        STATE_ON,
+        {**state.attributes, LightEntityStateAttribute.BRIGHTNESS: 100},
+    )
+
+
+@pytest.mark.parametrize(
+    ("interrupt", "expected"),
+    [
+        pytest.param(_external_off, STATE_OFF, id="external-off"),
+        pytest.param(_timed_out_off, STATE_OFF, id="homekit-off-after-timeout"),
+        pytest.param(_newer_on, STATE_ON, id="newer-on"),
+    ],
+)
+async def test_slow_schedule_cannot_undo_off(
+    hass: HomeAssistant,
+    hk_driver: HomeDriver,
+    interrupt: Callable[[HomeAssistant, HomeDriver, Light], Coroutine[Any, Any, None]],
+    expected: str,
+) -> None:
+    """Only reverse a late On attributable to this schedule."""
+    acc = await _setup_light(hass, hk_driver)
+    release = asyncio.Event()
+    started = asyncio.Event()
+    state = hass.states.get(acc.entity_id)
+    assert state
+
+    async def turn_on(call: ServiceCall) -> None:
+        started.set()
+        await release.wait()
+        hass.states.async_set(
+            acc.entity_id, STATE_ON, state.attributes, context=call.context
+        )
+
+    async def turn_off(call: ServiceCall) -> None:
+        hass.states.async_set(
+            acc.entity_id, STATE_OFF, state.attributes, context=call.context
+        )
+
+    hass.services.async_register(LIGHT_DOMAIN, "turn_on", turn_on)
+    hass.services.async_register(LIGHT_DOMAIN, "turn_off", turn_off)
+    acc.async_set_adaptive_color_temperature(300)
+    _fire_light_coalesce(hass)
+    try:
+        await asyncio.sleep(0)
+        assert started.is_set()
+        await interrupt(hass, hk_driver, acc)
+        await asyncio.sleep(0)
+        assert hass.states.is_state(acc.entity_id, expected)
+    finally:
+        release.set()
+    await hass.async_block_till_done()
+    assert hass.states.is_state(acc.entity_id, expected)
+
+
+async def test_overlapping_room_skips_only_pending_members(
+    hass: HomeAssistant, hk_driver: HomeDriver, run_driver: HomeDriver
+) -> None:
+    """An Off for another room protects their common member during polling."""
+    room = _setup_room(hass, hk_driver)
+    modes = LightEntityCapabilityAttribute.SUPPORTED_COLOR_MODES
+    attrs = {modes: [ColorMode.COLOR_TEMP], LightEntityStateAttribute.BRIGHTNESS: 180}
+    hass.states.async_set("light.b", STATE_ON, attrs)
+    hass.states.async_set(
+        "light.other", STATE_ON, {**attrs, ATTR_ENTITY_ID: ["light.a"]}
+    )
+    other = Light(
+        hass, run_driver, "Other", "light.other", 1, {CONF_ADAPTIVE_LIGHTING: True}
+    )
+    run_driver.add_accessory(other)
+    other.run()
+    async_mock_service(hass, LIGHT_DOMAIN, "turn_off")
+    calls = async_mock_service(hass, LIGHT_DOMAIN, "turn_on")
+    await _write_chars(hass, run_driver, other, {"on": 0})
+    await _write_control(hass, room, TRANSITION_CONTROL_WRITE)
+    await _wait_for_light_coalesce(hass)
+    (call,) = calls
+    assert call.data[ATTR_ENTITY_ID] == ["light.b"]

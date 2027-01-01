@@ -1,5 +1,6 @@
 """Class to hold all light accessories."""
 
+from asyncio import current_task
 from datetime import datetime
 import logging
 from typing import TYPE_CHECKING, Any, override
@@ -31,13 +32,15 @@ from homeassistant.const import (
 )
 from homeassistant.core import (
     CALLBACK_TYPE,
+    Context,
     Event,
     EventStateChangedData,
+    HomeAssistant,
     State,
     callback,
 )
 from homeassistant.helpers.entity_component import DATA_INSTANCES
-from homeassistant.helpers.event import async_call_later
+from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 from homeassistant.util import dt as dt_util
 from homeassistant.util.color import (
     color_temperature_kelvin_to_mired,
@@ -70,7 +73,11 @@ from .const import (
     PROP_MIN_VALUE,
     SERV_LIGHTBULB,
 )
-from .light_commands import LightCommand, async_get_light_command_slot
+from .light_commands import (
+    DATA_LIGHT_COMMANDS,
+    LightCommand,
+    async_get_light_command_slot,
+)
 from .util import get_min_max, max_kelvin_to_mireds
 
 if TYPE_CHECKING:
@@ -90,17 +97,23 @@ DEFAULT_MAX_COLOR_TEMP = 6500  # 153 mireds
 COLOR_MODES_WITH_WHITES = {ColorMode.RGBW, ColorMode.RGBWW, ColorMode.WHITE}
 
 
-def _is_group(attributes: Mapping[str, Any]) -> bool:
-    """Return whether a light is made of others.
-
-    Its curve would switch on a member that is off, and be undone, or undo,
-    what is sent to a member. Light groups list their members in one attribute,
-    the groups of an integration, such as ZHA or MQTT, in another.
-    """
-    return any(
-        attributes.get(name) is not None
-        for name in (ATTR_ENTITY_ID, ATTR_GROUP_ENTITIES)
-    )
+def _light_members(hass: HomeAssistant, entity_id: str) -> set[str]:
+    """Expand nested light groups and Hue rooms, ignoring cycles."""
+    pending = [entity_id]
+    seen: set[str] = set()
+    members: set[str] = set()
+    while pending:
+        target = pending.pop()
+        if target in seen or not target.startswith("light."):
+            continue
+        seen.add(target)
+        if (state := hass.states.get(target)) is None:
+            continue
+        if ATTR_ENTITY_ID in state.attributes:
+            pending.extend(state.attributes[ATTR_ENTITY_ID] or ())
+        else:
+            members.add(target)
+    return members
 
 
 class _LightServiceDelegate(ServiceDelegate):  # type: ignore[misc]
@@ -179,10 +192,13 @@ class Light(HomeAccessory):
 
         # WHITE and RGBW lights get a single temperature, with no curve to follow.
         self._adaptive_lighting_enabled = self._supports_adaptive_lighting(attributes)
-        if self.config.get(CONF_ADAPTIVE_LIGHTING) and _is_group(attributes):
+        if (
+            self.config.get(CONF_ADAPTIVE_LIGHTING)
+            and ATTR_GROUP_ENTITIES in attributes
+            and ATTR_ENTITY_ID not in attributes
+        ):
             _LOGGER.warning(
-                "%s: ignoring adaptive_lighting, it is not supported on groups; "
-                "set it on each of the lights instead",
+                "%s: ignoring adaptive_lighting, no light members listed in entity_id",
                 self.entity_id,
             )
         self._light_commands = async_get_light_command_slot(
@@ -298,9 +314,15 @@ class Light(HomeAccessory):
         color_modes = (
             attributes.get(LightEntityCapabilityAttribute.SUPPORTED_COLOR_MODES) or []
         )
+        if not self.config.get(CONF_ADAPTIVE_LIGHTING):
+            return False
+        if ATTR_ENTITY_ID in attributes:
+            return (
+                color_temp_supported(color_modes)
+                and CONF_RGB_BELOW_KELVIN not in self.config
+            )
         return bool(
-            self.config.get(CONF_ADAPTIVE_LIGHTING)
-            and not _is_group(attributes)
+            ATTR_GROUP_ENTITIES not in attributes
             and brightness_supported(color_modes)
             and (color_temp_supported(color_modes) or ColorMode.RGBWW in color_modes)
         )
@@ -335,7 +357,9 @@ class Light(HomeAccessory):
 
     def _reload_values(self, attributes: Mapping[str, Any]) -> list[Any]:
         """Return the values whose change calls for a new accessory."""
-        return [attributes.get(name) for name in self._reload_on_change_attrs]
+        return [ATTR_ENTITY_ID in attributes] + [
+            attributes.get(name) for name in self._reload_on_change_attrs
+        ]
 
     @override
     @callback
@@ -639,9 +663,122 @@ class Light(HomeAccessory):
         )
         return succeeded
 
+    def _curve_targets(self) -> list[str]:
+        """Select lit members at dispatch and order overlapping accessory writes."""
+        targets = {self.entity_id}
+        state = self.hass.states.get(self.entity_id)
+        if state is None or self.outdated:
+            return []
+        if ATTR_ENTITY_ID in state.attributes:
+            targets = {
+                member
+                for member in _light_members(self.hass, self.entity_id)
+                if (state := self.hass.states.get(member))
+                and state.state == STATE_ON
+                and color_temp_supported(
+                    state.attributes.get(
+                        LightEntityCapabilityAttribute.SUPPORTED_COLOR_MODES
+                    )
+                )
+            }
+        if not targets:
+            return []
+        shared = {}
+        skipped = False
+        for entity_id, slot in self.hass.data[DATA_LIGHT_COMMANDS].items():
+            if slot is self._light_commands:
+                continue
+            if entity_id not in targets and (
+                (other := self.hass.states.get(entity_id)) is None
+                or ATTR_ENTITY_ID not in other.attributes
+            ):
+                continue
+            if overlap := targets & _light_members(self.hass, entity_id):
+                if slot.blocks_group_update:
+                    targets -= overlap
+                    skipped = True
+                else:
+                    shared[slot] = overlap
+        if skipped and targets:
+            self._async_discard_curve()
+        task = current_task()
+        if TYPE_CHECKING:
+            assert task is not None
+        for slot, overlap in shared.items():
+            if targets & overlap:
+                slot.track_shared_curve(task)
+        return sorted(targets)
+
+    async def _async_send_curve(
+        self, params: dict[str, Any], targets: list[str]
+    ) -> bool:
+        """Undo a late scheduled On only when its own state report reversed Off."""
+        context = Context()
+        switched_off: set[str] = set()
+        queues = self.hass.data[DATA_LIGHT_COMMANDS]
+        tokens = {
+            target: slot.turn_on_token
+            for target in targets
+            if (slot := queues.get(target)) is not None
+        }
+        token = self._light_commands.turn_on_token
+
+        @callback
+        def record_power(event: Event[EventStateChangedData]) -> None:
+            state = event.data["new_state"]
+            if state and state.context.id == context.id:
+                return
+            if state and state.state == STATE_OFF:
+                switched_off.add(state.entity_id)
+            else:
+                switched_off.discard(event.data["entity_id"])
+
+        cancel = async_track_state_change_event(self.hass, targets, record_power)
+        try:
+            succeeded = await self.async_call_service_and_wait(
+                LIGHT_DOMAIN,
+                LightService.TURN_ON,
+                params,
+                fire_event=False,
+                context=context,
+            )
+        finally:
+            cancel()
+        if not succeeded:
+            self._async_discard_curve()
+        if (
+            not switched_off
+            or token != self._light_commands.turn_on_token
+            or not self._subscriptions
+        ):
+            return succeeded
+        reversed_off = [
+            target
+            for target in switched_off
+            if (state := self.hass.states.get(target))
+            and state.state == STATE_ON
+            and state.context.id == context.id
+            and (
+                target not in tokens
+                or (
+                    (slot := queues.get(target))
+                    and slot.turn_on_token == tokens[target]
+                )
+            )
+        ]
+        if reversed_off:
+            await self.async_call_service_and_wait(
+                LIGHT_DOMAIN,
+                LightService.TURN_OFF,
+                {TargetKey.ENTITY_ID: reversed_off},
+                fire_event=False,
+            )
+        return succeeded
+
     async def _async_send_light_command(self, command: LightCommand) -> bool:
         """Send a command to the light, built from the newest state."""
         previous_temperature = curve_temperature = None
+        targets: list[str] = []
         if command.service == LightService.TURN_OFF:
             params: dict[str, Any] = {TargetKey.ENTITY_ID: self.entity_id}
             description = command.description
@@ -666,6 +803,11 @@ class Light(HomeAccessory):
                 if self.adaptive_lighting:
                     self.adaptive_lighting.discard_applied()
                 return True
+            if command.curve_only:
+                targets = self._curve_targets()
+                if not targets:
+                    self._async_discard_curve()
+                    return True
             if command.curve:
                 # Bulbs on the RGBWW/RGB paths do not report color_temp_kelvin,
                 # so the state update would leave the characteristic stale.
@@ -679,15 +821,16 @@ class Light(HomeAccessory):
                 char_values,
                 params,
             )
-        succeeded = await self.async_call_service_and_wait(
-            LIGHT_DOMAIN,
-            command.service,
-            params,
-            description,
-            fire_event=not command.curve_only,
-        )
-        if not succeeded and command.sets_colour:
-            self._async_discard_curve()
+        if command.curve_only:
+            if targets != [self.entity_id]:
+                params[TargetKey.ENTITY_ID] = targets
+            succeeded = await self._async_send_curve(params, targets)
+        else:
+            succeeded = await self.async_call_service_and_wait(
+                LIGHT_DOMAIN, command.service, params, description
+            )
+            if not succeeded and command.sets_colour:
+                self._async_discard_curve()
         if (
             not succeeded
             and curve_temperature is not None

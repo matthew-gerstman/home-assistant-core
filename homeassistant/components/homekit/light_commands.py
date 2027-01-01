@@ -173,6 +173,16 @@ class LightCommandSlot:
         )
 
     @property
+    def blocks_group_update(self) -> bool:
+        """A group schedule must not overtake work on a shared bulb."""
+        return bool(
+            self.busy
+            or self._active_calls
+            or self._late_calls
+            or self.turn_off_blocks_curve
+        )
+
+    @property
     def turn_on_unconfirmed(self) -> bool:
         """Whether a turn-on may still switch on a light that reads off."""
         return bool(self.pending_turn_on or self.on_in_flight)
@@ -387,6 +397,12 @@ class LightCommandSlot:
             self._start(command)
             return
         self._set_waiting(self._merge(self._waiting, command), new_point=command.curve)
+        self._wait_for_calls()
+
+    @callback
+    def track_shared_curve(self, call: asyncio.Task[bool]) -> None:
+        """A scheduled call from another accessory includes this light."""
+        self.track(call, LightService.TURN_ON)
         self._wait_for_calls()
 
     @callback
