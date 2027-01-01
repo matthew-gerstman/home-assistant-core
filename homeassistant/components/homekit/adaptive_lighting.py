@@ -21,9 +21,11 @@ from pyhap.adaptive_lighting import (
 )
 
 from homeassistant.components.light import LightEntityStateAttribute
-from homeassistant.const import STATE_ON
+from homeassistant.const import STATE_ON, STATE_UNAVAILABLE
 from homeassistant.core import Event, EventStateChangedData, callback
 from homeassistant.helpers.event import async_track_state_change_event
+
+from .curve_record import async_get_curve_record
 
 if TYPE_CHECKING:
     from pyhap.adaptive_lighting import ActiveTransition
@@ -81,8 +83,10 @@ class AdaptiveLightingController:
             service,
             loop=accessory.driver.loop,
             on_apply_temperature=self._apply_temperature,
-            on_disable=accessory.async_forget_curve,
+            on_disable=self._handle_disable,
         )
+        # Whether the next point is the first of a schedule a person switched on.
+        self._newly_armed = True
         self._cancel_state: Callable[[], None] | None = None
 
     @property
@@ -112,7 +116,15 @@ class AdaptiveLightingController:
 
     def schedule_restore(self) -> None:
         """Resume the schedule persisted in the accessory's driver state."""
+        self._newly_armed = False
         self._lib.restore()
+        self._newly_armed = self.transition is None
+
+    @callback
+    def _handle_disable(self) -> None:
+        """Drop what the schedule still holds once it ends."""
+        self._newly_armed = True
+        self.accessory.async_forget_curve()
 
     @callback
     def _apply_temperature(self, mireds: int) -> None:
@@ -122,6 +134,10 @@ class AdaptiveLightingController:
         dropped one has to be discarded or it would never be sent again.
         """
         state = self.hass.states.get(self.entity_id)
+        if self._newly_armed:
+            # A renewed schedule is not one, it leaves a changed light alone.
+            self._newly_armed = False
+            self.accessory.async_take_over_curve()
         if (
             state is None
             or state.state != STATE_ON
@@ -142,6 +158,8 @@ class AdaptiveLightingController:
         the old colour for as long as that interval.
         """
         new_state = event.data["new_state"]
+        if new_state is not None and new_state.state == STATE_UNAVAILABLE:
+            async_get_curve_record(self.hass, self.entity_id).reset(take_over=False)
         if new_state is None or new_state.state != STATE_ON:
             # A bulb keeps its own colour while it is off, so the curve has
             # to be written again on the way back even if the point has not
