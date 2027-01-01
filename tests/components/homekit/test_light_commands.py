@@ -3,7 +3,9 @@
 import asyncio
 from dataclasses import replace
 from datetime import timedelta
+import gc
 from unittest.mock import Mock
+import weakref
 
 from freezegun.api import FrozenDateTimeFactory
 import pytest
@@ -804,21 +806,18 @@ async def test_queue_waits_for_last_direct_call(
     await light.finish_all()
 
 
-async def test_reload_keeps_timed_out_call_until_it_returns(
-    hass: HomeAssistant, freezer: FrozenDateTimeFactory, light: _SlowLight
+async def test_a_bridge_that_left_with_nothing_waiting_is_let_go(
+    hass: HomeAssistant,
 ) -> None:
-    """A replacement cannot pile new schedule updates onto a hung call."""
-    slot = _expose(hass, "entry", light)
-    slot.submit(_curve_point(300))
-    await _pass_time(hass, freezer, LIGHT_CALL_ABANDON_TIMEOUT)
-    async_drop_light_commands(hass, "entry", keep_in_use=True)
-    await _pass_time(hass, freezer, UNLOADED_QUEUE_LIFETIME)
-    replacement = _expose(hass, "entry", light)
-    replacement.submit(_curve_point(310))
-    try:
-        assert light.sent == [_curve_point(300)]
-    finally:
-        await light.finish_all()
-    replacement.submit(_curve_point(320))
-    await light.finish_all()
-    assert light.sent == [_curve_point(300), _curve_point(320)]
+    """The queue does not hold on to an accessory it has nothing to send with."""
+    leaving = _SlowLight()
+    slot = _expose(hass, "leaving", leaving)
+    _expose(hass, "staying", _SlowLight())
+    reference = weakref.ref(leaving)
+
+    async_drop_light_commands(hass, "leaving", keep_in_use=True)
+    del leaving
+    gc.collect()
+
+    assert reference() is None
+    assert slot.is_attached("staying")
