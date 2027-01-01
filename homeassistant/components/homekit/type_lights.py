@@ -478,6 +478,11 @@ class Light(HomeAccessory):
         """Whether the light reports the curve's temperature as it was sent."""
         return self.color_temp_supported and CONF_RGB_BELOW_KELVIN not in self.config
 
+    @property
+    def curve_taking_over(self) -> bool:
+        """Whether HomeKit asked for the next point, so no report is awaited."""
+        return async_get_curve_record(self.hass, self.entity_id).taking_over
+
     @callback
     def async_take_over_curve(self) -> None:
         """Let a schedule a person switched on replace what the light shows."""

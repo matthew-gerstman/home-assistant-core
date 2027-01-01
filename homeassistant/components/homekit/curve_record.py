@@ -51,6 +51,11 @@ class CurveRecord:
         self._take_over = False
         self._released = False
 
+    @property
+    def taking_over(self) -> bool:
+        """Whether the next point replaces whatever the light shows."""
+        return self._take_over
+
     @callback
     def reset(self, *, take_over: bool) -> None:
         """Follow the schedule again, whatever the light shows if taking over."""

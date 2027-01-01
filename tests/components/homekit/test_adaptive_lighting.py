@@ -52,6 +52,7 @@ from homeassistant.components.homekit.adaptive_lighting import (
     CHAR_ACTIVE_TRANSITION_COUNT,
     CHAR_SUPPORTED_TRANSITION_CONFIGURATION,
     CHAR_TRANSITION_CONTROL,
+    REPORT_WAIT,
 )
 from homeassistant.components.homekit.const import (
     CHAR_BRIGHTNESS,
@@ -286,6 +287,12 @@ async def _wait_for_light_coalesce(hass: HomeAssistant) -> None:
     """Wait for the light characteristic writes to be coalesced into a call."""
     _fire_light_coalesce(hass)
     await hass.async_block_till_done()
+
+
+async def _wait_for_report(hass: HomeAssistant) -> None:
+    """Wait for the rest of a change made outside HomeKit, and for the curve."""
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=REPORT_WAIT))
+    await _wait_for_light_coalesce(hass)
 
 
 def _active_transitions(acc: Light) -> int:
@@ -1002,7 +1009,7 @@ async def test_a_light_that_comes_back_different_is_rebuilt(
 
     hass.states.async_set("light.demo", STATE_ON, attributes | changed_attributes)
     await hass.async_block_till_done()
-    await _wait_for_light_coalesce(hass)
+    await _wait_for_report(hass)
 
     assert reloads == expected_reloads
     assert len(call_turn_on) == expected_writes
@@ -1076,7 +1083,7 @@ async def test_the_curve_resumes_when_the_old_range_is_back(
     call_turn_on.clear()
 
     hass.states.async_set("light.demo", STATE_ON, attributes)
-    await _wait_for_light_coalesce(hass)
+    await _wait_for_report(hass)
 
     assert len(call_turn_on) == 1
 
@@ -1614,7 +1621,7 @@ async def test_switching_the_light_on_applies_the_curve_at_once(
         },
     )
     await hass.async_block_till_done()
-    await _wait_for_light_coalesce(hass)
+    await _wait_for_report(hass)
 
     assert len(call_turn_on) == 1
     assert LightServiceArgument.COLOR_TEMP_KELVIN in call_turn_on[0].data
@@ -1646,7 +1653,7 @@ async def test_a_brightness_change_applies_the_curve_at_once(
         },
     )
     await hass.async_block_till_done()
-    await _wait_for_light_coalesce(hass)
+    await _wait_for_report(hass)
 
     assert len(call_turn_on) == 2
     assert call_turn_on[1].data[LightServiceArgument.COLOR_TEMP_KELVIN] != at_full
@@ -2288,7 +2295,7 @@ async def test_a_curve_point_dropped_for_an_off_that_fails_is_sent_again(
     assert len(landed) == 1
 
     acc.adaptive_lighting.update_now()
-    await _wait_for_light_coalesce(hass)
+    await _wait_for_report(hass)
 
     assert len(landed) == 2
 
@@ -4431,7 +4438,7 @@ async def test_a_replacement_that_starts_off_does_not_stay_blocked_by_an_old_off
     _report_the_light(hass, STATE_ON)
     await asyncio.sleep(0)
     await _curve_tick(hass, new)
-    await _wait_for_light_coalesce(hass)
+    await _wait_for_report(hass)
 
     assert call_turn_on
 
@@ -4983,7 +4990,7 @@ async def test_a_change_outside_homekit_is_left_alone(
     acc, calls = await _start_following(hass, hk_driver, freezer)
 
     _report_light(hass, **changes)
-    await _wait_for_light_coalesce(hass)
+    await _wait_for_report(hass)
     await _next_point(hass, acc)
     await _next_point(hass, acc)
 
@@ -5005,8 +5012,34 @@ async def test_a_scene_that_switches_the_light_on_is_left_alone(
     _report_light(hass, STATE_OFF)
     await hass.async_block_till_done()
     _report_light(hass, **changes)
-    await _wait_for_light_coalesce(hass)
+    await _wait_for_report(hass)
     await _next_point(hass, acc)
+
+    assert calls == []
+
+
+@pytest.mark.parametrize("changes", [COLOURED, WARM_WHITE], ids=["colour", "white"])
+async def test_a_scene_reported_in_parts_is_left_alone(
+    hass: HomeAssistant,
+    hk_driver: HomeDriver,
+    freezer: FrozenDateTimeFactory,
+    changes: dict[str, Any],
+) -> None:
+    """A light can report that it came on before it reports the colour."""
+    acc, calls = await _start_following(hass, hk_driver, freezer)
+    state = hass.states.get(DEMO_LIGHT)
+    assert state is not None
+    assert acc.adaptive_lighting is not None
+
+    _report_light(hass, STATE_OFF)
+    await hass.async_block_till_done()
+    hass.states.async_set(DEMO_LIGHT, STATE_ON, state.attributes)
+    await _wait_for_light_coalesce(hass)
+    # An update that is due in between waits as well.
+    acc.adaptive_lighting.update_now()
+    await _wait_for_light_coalesce(hass)
+    _report_light(hass, **changes)
+    await _wait_for_report(hass)
 
     assert calls == []
 
@@ -5028,7 +5061,7 @@ async def test_a_brightness_change_outside_homekit_keeps_the_curve(
             LightEntityStateAttribute.BRIGHTNESS: 50,
         },
     )
-    await _wait_for_light_coalesce(hass)
+    await _wait_for_report(hass)
 
     assert len(calls) == 1
 
@@ -5127,7 +5160,7 @@ async def test_a_light_that_lost_power_follows_the_curve_again(
     _report_light(hass, STATE_UNAVAILABLE)
     await hass.async_block_till_done()
     _report_light(hass, **WARM_WHITE)
-    await _wait_for_light_coalesce(hass)
+    await _wait_for_report(hass)
 
     assert len(calls) == 1
 
