@@ -32,6 +32,7 @@ from homeassistant.const import (
     CONF_NAME,
     CONF_PORT,
     EVENT_HOMEASSISTANT_STOP,
+    Platform,
 )
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, State, callback
 from homeassistant.exceptions import Unauthorized
@@ -125,6 +126,8 @@ from .util import (
 _LOGGER = logging.getLogger(__name__)
 
 MAX_DEVICES = 150  # includes the bridge
+
+PLATFORMS = [Platform.SWITCH]
 
 PORT_CLEANUP_CHECK_INTERVAL_SECS = 1
 
@@ -261,6 +264,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: HomeKitConfigEntry) -> N
         await homekit.async_start()
 
     entry.async_on_unload(async_at_started(hass, _async_start_homekit))
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
 
 async def _async_update_listener(
@@ -274,6 +278,7 @@ async def _async_update_listener(
 
 async def async_unload_entry(hass: HomeAssistant, entry: HomeKitConfigEntry) -> None:
     """Unload a config entry."""
+    await hass.config_entries.async_unload_platforms_or_raise(entry, PLATFORMS)
     async_dismiss_setup_message(hass, entry.entry_id)
     entry_data = entry.runtime_data
     homekit = entry_data.homekit
@@ -616,6 +621,17 @@ class HomeKit:
         if acc := self.bridge.accessories.pop(aid, None):
             return cast(HomeAccessory, acc)
         return None
+
+    @callback
+    def async_get_accessory(self, entity_id: str) -> HomeAccessory | None:
+        """Return the running accessory of an entity."""
+        if not self.driver or not self.aid_storage:
+            return None
+        if self.bridge:
+            aid = self.aid_storage.get_allocated_aid_for_entity_id(entity_id)
+            return cast(HomeAccessory | None, self.bridge.accessories.get(aid))
+        accessory = cast(HomeAccessory | None, self.driver.accessory)
+        return accessory if accessory and accessory.entity_id == entity_id else None
 
     async def async_configure_accessories(self) -> list[State]:
         """Configure accessories for the included states."""

@@ -530,6 +530,44 @@ class Light(HomeAccessory):
                 take_over=self.hass.states.is_state(member, STATE_ON)
             )
 
+    @property
+    def curve_members(self) -> set[str]:
+        """The lights a schedule writes to, which is the light itself or its members."""
+        return _curve_members(self.hass, self.entity_id)
+
+    @property
+    def has_curve(self) -> bool:
+        """Whether the Home app gave the light a schedule that can be left and resumed."""
+        return (
+            self._reports_curve
+            and self.adaptive_lighting is not None
+            and self.adaptive_lighting.transition is not None
+        )
+
+    @property
+    def follows_curve(self) -> bool:
+        """Whether no light the schedule writes to is left alone."""
+        return self.has_curve and all(
+            async_get_curve_record(self.hass, member).follows(state)
+            for member in self.curve_members
+            if (state := self.hass.states.get(member))
+        )
+
+    @callback
+    def async_follow_curve(self) -> None:
+        """Resume the schedule, also on a light that is only now coming on."""
+        for member in self.curve_members:
+            async_get_curve_record(self.hass, member).reset(take_over=True)
+        if self.adaptive_lighting:
+            self.adaptive_lighting.resume()
+
+    @callback
+    def async_leave_curve(self) -> None:
+        """Keep the schedule, but stop writing it to the light."""
+        for member in self.curve_members:
+            async_get_curve_record(self.hass, member).release()
+        self.async_forget_curve()
+
     def _changed_members(self) -> set[str]:
         """Return the lit lights that no longer show what a schedule sent."""
         return {
