@@ -1,20 +1,20 @@
 {
-	"entity": {
-		"switch": {
-			"adaptive_lighting": {
-				"default": "mdi:theme-light-dark"
-			}
-		}
-	},
-	"services": {
-		"reload": {
-			"service": "mdi:reload"
-		},
-		"reset_accessory": {
-			"service": "mdi:cog-refresh"
-		},
-		"unpair": {
-			"service": "mdi:link-variant-off"
-		}
-	}
+  "entity": {
+    "switch": {
+      "adaptive_lighting": {
+        "default": "mdi:theme-light-dark"
+      }
+    }
+  },
+  "services": {
+    "reload": {
+      "service": "mdi:reload"
+    },
+    "reset_accessory": {
+      "service": "mdi:cog-refresh"
+    },
+    "unpair": {
+      "service": "mdi:link-variant-off"
+    }
+  }
 }
