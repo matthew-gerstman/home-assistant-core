@@ -6,7 +6,9 @@ it shows a colour or a temperature that is not theirs.
 """
 
 from collections import deque
+from collections.abc import Callable
 from datetime import datetime, timedelta
+from functools import partial
 
 from homeassistant.components.light import (
     ColorMode,
@@ -15,6 +17,7 @@ from homeassistant.components.light import (
 )
 from homeassistant.const import STATE_ON, STATE_UNAVAILABLE
 from homeassistant.core import HomeAssistant, State, callback
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.util import dt as dt_util
 from homeassistant.util.color import color_temperature_kelvin_to_mired
 from homeassistant.util.hass_dict import HassKey
@@ -22,6 +25,9 @@ from homeassistant.util.hass_dict import HassKey
 from .const import DOMAIN
 
 DATA_CURVE_RECORDS: HassKey[dict[str, CurveRecord]] = HassKey(f"{DOMAIN}_curve_records")
+
+# Sent when a light starts or stops following its schedule.
+SIGNAL_CURVE_CHANGED = f"{DOMAIN}_curve_changed"
 
 # Lights round the temperature they are sent.
 TOLERANCE_MIREDS = 5
@@ -47,8 +53,9 @@ COLOUR_MODES = {
 class CurveRecord:
     """The points sent to one light, and whether it was changed since."""
 
-    def __init__(self) -> None:
+    def __init__(self, on_change: Callable[[], None] | None = None) -> None:
         """Create the record of a light no schedule has written to."""
+        self._on_change = on_change
         self._points: deque[float] = deque(maxlen=REMEMBERED_POINTS)
         self._sent_at: datetime | None = None
         self._take_over_until: datetime | None = None
@@ -68,7 +75,28 @@ class CurveRecord:
         self._points.clear()
         self._sent_at = None
         self._take_over_until = dt_util.utcnow() + TAKE_OVER_TIME if take_over else None
-        self._released = False
+        self._set_released(False)
+
+    @callback
+    def release(self) -> None:
+        """Leave the light alone, whatever it shows."""
+        self._take_over_until = None
+        self._set_released(True)
+
+    @callback
+    def _set_released(self, released: bool) -> None:
+        """Note whether the light is left alone."""
+        if released == self._released:
+            return
+        self._released = released
+        if self._on_change:
+            self._on_change()
+
+    def follows(self, state: State) -> bool:
+        """Return whether the light is not left alone, without noting a change."""
+        return not self._released and (
+            state.state != STATE_ON or self.taking_over or not self._changed(state)
+        )
 
     @callback
     def may_write(self, state: State) -> bool:
@@ -82,7 +110,7 @@ class CurveRecord:
         if state.state != STATE_ON or self.taking_over or not self._changed(state):
             return True
         if not self._sent_at or dt_util.utcnow() - self._sent_at >= SETTLE_TIME:
-            self._released = True
+            self._set_released(True)
         return False
 
     @callback
@@ -122,4 +150,8 @@ class CurveRecord:
 def async_get_curve_record(hass: HomeAssistant, entity_id: str) -> CurveRecord:
     """Return the record the schedules of every bridge share for a light."""
     records = hass.data.setdefault(DATA_CURVE_RECORDS, {})
-    return records.setdefault(entity_id, CurveRecord())
+    if entity_id not in records:
+        records[entity_id] = CurveRecord(
+            partial(async_dispatcher_send, hass, SIGNAL_CURVE_CHANGED)
+        )
+    return records[entity_id]

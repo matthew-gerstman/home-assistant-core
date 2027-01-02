@@ -1,4 +1,11 @@
 {
+  "entity": {
+    "switch": {
+      "adaptive_lighting": {
+        "default": "mdi:theme-light-dark"
+      }
+    }
+  },
   "services": {
     "reload": {
       "service": "mdi:reload"

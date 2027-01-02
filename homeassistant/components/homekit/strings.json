@@ -17,6 +17,13 @@
       }
     }
   },
+  "entity": {
+    "switch": {
+      "adaptive_lighting": {
+        "name": "{light} adaptive lighting"
+      }
+    }
+  },
   "exceptions": {
     "accessory_not_found": {
       "message": "No HomeKit accessory found for device ID: {device_id}"

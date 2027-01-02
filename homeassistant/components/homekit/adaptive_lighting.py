@@ -24,9 +24,10 @@ from pyhap.adaptive_lighting import (
 from homeassistant.components.light import LightEntityStateAttribute
 from homeassistant.const import STATE_ON, STATE_UNAVAILABLE
 from homeassistant.core import Event, EventStateChangedData, HassJob, callback
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 
-from .curve_record import async_get_curve_record
+from .curve_record import SIGNAL_CURVE_CHANGED, async_get_curve_record
 
 if TYPE_CHECKING:
     from pyhap.adaptive_lighting import ActiveTransition
@@ -124,6 +125,7 @@ class AdaptiveLightingController:
         self._newly_armed = False
         self._lib.restore()
         self._newly_armed = self.transition is None
+        async_dispatcher_send(self.hass, SIGNAL_CURVE_CHANGED)
 
     @callback
     def _handle_disable(self) -> None:
@@ -131,6 +133,7 @@ class AdaptiveLightingController:
         self._stop_waiting()
         self._newly_armed = True
         self.accessory.async_forget_curve()
+        async_dispatcher_send(self.hass, SIGNAL_CURVE_CHANGED)
 
     @callback
     def _apply_temperature(self, mireds: int) -> None:
@@ -144,6 +147,7 @@ class AdaptiveLightingController:
             # A renewed schedule is not one, it leaves a changed light alone.
             self._newly_armed = False
             self.accessory.async_take_over_curve()
+            async_dispatcher_send(self.hass, SIGNAL_CURVE_CHANGED)
         if (
             state is None
             or state.state != STATE_ON
@@ -219,6 +223,13 @@ class AdaptiveLightingController:
         if self._cancel_state is not None:
             self._cancel_state()
             self._cancel_state = None
+
+    @callback
+    def resume(self) -> None:
+        """Write the current point again, without waiting for a report."""
+        self._stop_waiting()
+        self._lib.discard_applied()
+        self._lib.update_now()
 
     @callback
     def notify_manual_change(self) -> None:
